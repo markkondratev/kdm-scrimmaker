@@ -255,6 +255,12 @@ td b,.tiles b,.meter b,.counter{font-weight:900;letter-spacing:-.03em}
 th{border-bottom:1px solid var(--gold)}
 .chartwrap .cv{font-weight:900}
 .toast{border-radius:20px;background:var(--gold);color:var(--on-accent);font-weight:800}
+.lrows{display:flex;flex-direction:column;gap:6px}
+.lrow{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:8px 12px;align-items:center;padding:8px 12px;border:1px solid var(--line);border-radius:16px}
+.lrow.new{grid-template-columns:auto minmax(0,1fr) auto auto}
+.lrow .ln{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lrow input[type=text]{width:100%}
+@media (max-width:640px){.lrow,.lrow.new{grid-template-columns:auto minmax(0,1fr)}}
 .who-me{font-weight:700;font-size:.88rem;color:var(--muted);max-width:14em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .grid2{grid-template-columns:minmax(0,390px) minmax(0,1fr)}
 @media (max-width:820px){.grid2{grid-template-columns:minmax(0,1fr)}}
@@ -292,6 +298,46 @@ th{border-bottom:1px solid var(--gold)}
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script src="firebase-config.js"></script>
+<script type="module">
+// Reads a League lobby screenshot with Gemini through Firebase AI Logic (free Gemini Developer API tier).
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.3.0/firebase-app.js";
+import { getAI, getGenerativeModel, GoogleAIBackend } from "https://www.gstatic.com/firebasejs/13.3.0/firebase-ai.js";
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "https://www.gstatic.com/firebasejs/13.3.0/firebase-app-check.js";
+const MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"];
+const PROMPT = `This is a screenshot of a League of Legends custom game lobby (two teams of up to five, plus maybe a spectator list and an invite list).
+List every player who is in a team slot. Ignore empty slots, the "Invited" list and spectators.
+For each player give:
+- name: the summoner name exactly as shown, keeping special or accented characters. Leave out the word "Owner" under a name.
+- tier: the rank text on the right (Iron, Bronze, Silver, Gold, Platinum, Emerald, Diamond, Master, Grandmaster, Challenger), or null if no rank is shown.
+- division: I, II, III or IV after the tier, or null (Master and above have none).
+- role: the position icon in the small box next to the name. top = a square with its top-left corner highlighted; bot = a square with its bottom-right corner highlighted; mid = a diagonal line across a square; jungle = a three-pronged claw or leaf; support = a winged shape. Use null if unsure.
+Reply with only JSON: {"players":[{"name":"...","tier":"Master","division":null,"role":"mid"}],"note":""}. "note" is one short sentence if anything was unclear, otherwise "".`;
+let model = null, mi = 0;
+function makeModel() {
+  const app = initializeApp(window.FIREBASE_CONFIG, "ai");
+  // App Check proves requests come from this site (reCAPTCHA Enterprise / Fraud Defense, invisible to visitors).
+  if (window.RECAPTCHA_SITE_KEY) initializeAppCheck(app, { provider: new ReCaptchaEnterpriseProvider(window.RECAPTCHA_SITE_KEY), isTokenAutoRefreshEnabled: true });
+  const ai = getAI(app, { backend: new GoogleAIBackend() });
+  return name => getGenerativeModel(ai, { model: name, generationConfig: { responseMimeType: "application/json", temperature: 0 } });
+}
+const toB64 = f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.onerror = rej; r.readAsDataURL(f); });
+window.__readLobby = async file => {
+  if (!model) model = makeModel();
+  const data = await toB64(file);
+  let lastErr;
+  for (; mi < MODELS.length; mi++) {
+    try {
+      const out = await model(MODELS[mi]).generateContent([PROMPT, { inlineData: { data, mimeType: file.type || "image/png" } }]);
+      const txt = out.response.text().replace(/^```(json)?|```$/g, "").trim();
+      return JSON.parse(txt);
+    } catch (e) {
+      lastErr = e;
+      if (!/not found|404|not supported|deprecat/i.test(String(e && e.message))) throw e;
+    }
+  }
+  throw lastErr;
+};
+</script>
 <script>
 (function(){
 const ROLES=[{k:'top',l:'Top'},{k:'jungle',l:'Jungle'},{k:'mid',l:'Mid'},{k:'bot',l:'Bot'},{k:'support',l:'Support'}];
@@ -589,7 +635,7 @@ function pendingBlock(){
 
 function viewLobby(){
   if(S.needsOwner&&!S.players.length)return `<div class="panel pending"><h2>Set up KDM ScrimMaker</h2><div class="hint">Nobody owns this app yet. Claim it, then open the Hidden tab to import your data.</div><div><button class="btn primary" data-act="claim">Make me the owner</button></div></div>`;
-  if(!S.players.length) return emptyRoster();
+  if(!S.players.length) return `<div class="stack">${lobbyScanBlock()}${emptyRoster()}</div>`;
   const n=[...S.selected].filter(id=>pById(id)).length;
   // selected players first, then alphabetical
   const sorted=S.players.slice().sort((a,b)=>(S.selected.has(b.id)-S.selected.has(a.id))||a.name.localeCompare(b.name));
@@ -641,7 +687,7 @@ function viewLobby(){
     </div>`;
   }
   const claim=S.needsOwner?`<div class="panel pending"><h2>Set up KDM ScrimMaker</h2><div class="hint">Nobody owns this app yet. The owner manages admins and can see hidden ratings. Claim it if you're setting it up.</div><div><button class="btn primary" data-act="claim">Make me the owner</button></div></div>`:'';
-  return `<div class="stack">${claim}${replayBlock()}${pendingBlock()}<div class="grid2">
+  return `<div class="stack">${claim}${lobbyScanBlock()}${replayBlock()}${pendingBlock()}<div class="grid2">
     <div class="panel"><div class="row between"><h2>Who's playing</h2><span class="counter num ${n===10?'full':''}">${n}/10</span></div>
       <div class="psearch"><input type="search" id="psearch" placeholder="Search players…" title="Type a name, press Enter to add the best match, Esc to clear" value="${esc(S.psearch||'')}" autocomplete="off" aria-label="Search players"></div>
       <div class="picker">${picker}</div>
@@ -1097,6 +1143,96 @@ function replayTargets(map){
   const pend=S.matches.filter(m=>m.status==='pending').sort((a,b)=>b.createdAt-a.createdAt).map(m=>({m,overlap:ov(m)}));
   return {same,pend};
 }
+// ---------- add players from a lobby screenshot (Gemini via Firebase AI Logic) ----------
+function lobbyScanBlock(){
+  if(!canWrite)return '';
+  const L=S.lscan||{};
+  if(L.status==='review')return lobbyReview();
+  return `<div class="scan" data-drop="lobbyscan"><div class="row between" style="align-items:flex-start">
+    <div style="min-width:0;flex:1 1 260px"><b>Add players from a lobby screenshot</b>
+      <div class="hint">Drop, paste (Ctrl+V) or choose a screenshot of the custom game lobby. Names, ranks and roles are read for you; you check them before anything is added.</div></div>
+    <div class="row">${L.status==='reading'?'<button class="btn small" data-act="lscanstop">Stop</button>':''}
+      <button class="btn" data-act="lscanpick" ${L.status==='reading'?'disabled':''}>Choose screenshot</button>
+      <input type="file" id="lscanfile" accept="image/png,image/jpeg,image/webp" hidden></div></div>
+    ${L.status==='reading'?'<div class="scanmsg reading" aria-live="polite">Reading the lobby… this takes a few seconds.</div>':''}
+    ${L.status==='error'?`<div class="scanmsg error" aria-live="polite">${esc(L.msg)}</div>`:''}</div>`;
+}
+function lobbyMatch(name){
+  const n=norm(name);if(!n)return null;
+  let p=S.players.find(q=>norm(q.name)===n||norm((q.riot||'').split('#')[0])===n);
+  if(!p)p=S.players.find(q=>{const a=norm(q.name);return n.length>=5&&a.length>=5&&lev(n,a)<=1});
+  return p||null;
+}
+function lobbyReview(){
+  const L=S.lscan,rows=L.rows;
+  const tierOpts=sel=>TIERS.map(t=>`<option ${t[0]===sel?'selected':''}>${t[0]}</option>`).join('');
+  const divOpts=sel=>DIVS.map(d=>`<option ${d===sel?'selected':''}>${d}</option>`).join('');
+  const roleOpts=sel=>`<option value="">No role</option>`+ROLES.map(r=>`<option value="${r.k}" ${r.k===sel?'selected':''}>${r.l}</option>`).join('');
+  const nNew=rows.filter(r=>!r.match&&r.add).length,nAll=rows.length;
+  const body=rows.map((r,i)=>{
+    const apex=TIERS.findIndex(t=>t[0]===r.tier)>=7;
+    if(r.match){const p=pById(r.match);const pr=p?`${p.tier}${TIERS.findIndex(t=>t[0]===p.tier)>=7?'':' '+(p.div||'')}`:'';
+      const lr=`${r.tier}${apex?'':' '+r.div}`,diff=p&&r.ranked&&pr!==lr;
+      return `<div class="lrow"><span class="tag main">In roster</span><span class="ln"><b>${esc(p?p.name:r.name)}</b>${p&&norm(p.name)!==norm(r.name)?` <span class="muted">(lobby: ${esc(r.name)})</span>`:''}</span>
+        <span class="hint">${diff?`Lobby shows <b>${esc(lr)}</b>, roster has ${esc(pr)}`:esc(pr)}</span>
+        ${diff?`<label class="row" style="gap:6px"><input type="checkbox" data-lupd="${i}" ${r.upd?'checked':''}> Update rank</label>`:'<span></span>'}</div>`}
+    return `<div class="lrow new"><label class="row" style="gap:6px"><input type="checkbox" data-ladd="${i}" ${r.add?'checked':''} aria-label="Add ${esc(r.name)}"><span class="tag off">New</span></label>
+      <input type="text" data-lf="name" data-i="${i}" value="${esc(r.name)}" maxlength="40" aria-label="Name">
+      <span class="row" style="gap:4px"><select data-lf="tier" data-i="${i}" aria-label="Rank">${tierOpts(r.tier)}</select><select data-lf="div" data-i="${i}" aria-label="Division" ${apex?'disabled':''}>${divOpts(r.div)}</select></span>
+      <select data-lf="role" data-i="${i}" aria-label="Role">${roleOpts(r.role)}</select>
+      ${r.ranked?'':'<span class="hint" style="grid-column:1/-1">No rank shown in the lobby, so it starts at Gold IV. Change it if you know better.</span>'}</div>`}).join('');
+  return `<div class="panel lreview">
+    <div class="row between"><h2>Players in this lobby</h2><span class="hint num">${nAll} found</span></div>
+    ${L.note?`<div class="hint">${esc(L.note)}</div>`:''}
+    <div class="lrows">${body||'<div class="hint">No players were found in that image.</div>'}</div>
+    <label class="row" style="gap:8px"><input type="checkbox" id="lsel" ${L.select?'checked':''}> Also select everyone in this lobby under “Who’s playing”</label>
+    <div class="row between"><button class="btn" data-act="lscanclose">Cancel</button>
+      <button class="btn primary" data-act="lscansave" ${L.saving?'disabled':''}>${nNew?`Add ${nNew} new player${nNew===1?'':'s'}`:'Done'}${L.select?' and select':''}</button></div></div>`;
+}
+async function lobbyScan(file){
+  if(!canWrite){toast('Only admins can add players.');return}
+  if(!file||!/^image\//.test(file.type)){toast('That isn’t an image.');return}
+  if(!window.__readLobby){S.lscan={status:'error',msg:'Screenshot reading is still loading. Try again in a few seconds.'};render();return}
+  const ctl={stop:false};S.lscan={status:'reading',ctl};S.tab='lobby';render();
+  try{
+    const res=await window.__readLobby(file);
+    if(ctl.stop||S.lscan.ctl!==ctl)return;
+    const seen=new Set(),rows=[];
+    for(const p of (Array.isArray(res&&res.players)?res.players:[])){
+      const name=String(p&&p.name||'').trim().slice(0,40);if(!name||seen.has(norm(name)))continue;seen.add(norm(name));
+      let tier=TIERS.find(t=>t[0].toLowerCase()===String(p.tier||'').toLowerCase());const ranked=!!tier;tier=tier?tier[0]:'Gold';
+      let div=String(p.division||'').toUpperCase();if(!DIVS.includes(div))div=ranked?'IV':'IV';
+      const role=ROLES.some(r=>r.k===p.role)?p.role:'';
+      const m=lobbyMatch(name);
+      rows.push({name,tier,div,role,ranked,match:m?m.id:null,add:!m,upd:false});
+    }
+    S.lscan={status:'review',rows,select:true,note:res&&typeof res.note==='string'?res.note.slice(0,200):''};
+  }catch(e){console.error(e);
+    const msg=String(e&&e.message||'');
+    S.lscan={status:'error',msg:/quota|rate|429/i.test(msg)?'Too many screenshots read just now. Wait a minute and try again.'
+      :/API has not been used|disabled|PERMISSION|403/i.test(msg)?'Screenshot reading isn’t switched on for this Firebase project yet (AI Logic).'
+      :'Couldn’t read players from that image. Try a clearer screenshot of the whole lobby.'}}
+  render();
+}
+async function lobbySave(){
+  const L=S.lscan;if(!L||L.saving)return;L.saving=true;render();
+  const ids=[];
+  const ok=await guard(async()=>{
+    for(const r of L.rows){
+      if(r.match){ids.push(r.match);
+        if(r.upd){const apex=TIERS.findIndex(t=>t[0]===r.tier)>=7;await db.doc('players/'+r.match).update({tier:r.tier,div:apex?'IV':r.div})}
+        continue}
+      if(!r.add)continue;
+      let name=r.name.trim().slice(0,40);if(!name)continue;
+      if(S.players.some(p=>p.name.toLowerCase()===name.toLowerCase()))name=(name+' 2').slice(0,40);
+      const ref=await db.collection('players').add({name,riot:'',tier:r.tier,div:r.div,roles:r.role?[r.role]:[],adjust:0});
+      ids.push(ref.id);
+    }},'Lobby players saved');
+  if(!ok){L.saving=false;render();return}
+  if(L.select){S.selected=new Set(ids.slice(0,10));saveSel();S.cur=null;S.wheel=null;S.mode=null}
+  S.lscan=null;render();
+}
+
 function replayBlock(){
   if(!canWrite)return '';
   const R=S.replay;
@@ -1172,8 +1308,9 @@ async function addReplayPlayer(i){
 function pendingNewest(){return S.matches.filter(m=>m.status==='pending').sort((a,b)=>b.createdAt-a.createdAt)[0]}
 const imgOf=list=>[...(list||[])].find(f=>f&&f.type&&f.type.startsWith('image/'));
 document.addEventListener('paste',ev=>{const rf=roflOf(ev.clipboardData&&ev.clipboardData.files);if(rf){ev.preventDefault();importReplay(rf);return}
-  if(!sampler||!canWrite||S.tab!=='lobby')return;const m=pendingNewest();if(!m)return;
-  const f=imgOf(ev.clipboardData&&ev.clipboardData.files);if(!f)return;ev.preventDefault();scan(m.id,f)});
+  if(!canWrite||S.tab!=='lobby')return;const f=imgOf(ev.clipboardData&&ev.clipboardData.files);if(!f)return;
+  if(ev.target&&ev.target.closest&&ev.target.closest('input,textarea'))return;
+  const m=sampler&&pendingNewest();ev.preventDefault();if(m)scan(m.id,f);else lobbyScan(f)});
 document.addEventListener('dragover',ev=>{const files=ev.dataTransfer&&[...(ev.dataTransfer.types||[])].includes('Files');
   if(files&&canWrite)ev.preventDefault();const z=ev.target.closest&&ev.target.closest('[data-drop]');if(z){ev.preventDefault();z.classList.add('over')}});
 document.addEventListener('dragleave',ev=>{const z=ev.target.closest&&ev.target.closest('[data-drop]');if(z&&!z.contains(ev.relatedTarget))z.classList.remove('over')});
@@ -1181,9 +1318,16 @@ document.addEventListener('drop',ev=>{const rf=roflOf(ev.dataTransfer&&ev.dataTr
   if(rf){ev.preventDefault();document.querySelectorAll('[data-drop].over').forEach(z=>z.classList.remove('over'));importReplay(rf);return}
   const z=ev.target.closest&&ev.target.closest('[data-drop]');if(!z){if(ev.dataTransfer&&ev.dataTransfer.files&&ev.dataTransfer.files.length)ev.preventDefault();return}ev.preventDefault();z.classList.remove('over');
   if(z.dataset.drop==='replay'){toast('That isn’t a .rofl replay file.');return}
+  if(z.dataset.drop==='lobbyscan'){const f=imgOf(ev.dataTransfer&&ev.dataTransfer.files);if(f)lobbyScan(f);else toast('Drop an image of the lobby.');return}
   const f=imgOf(ev.dataTransfer&&ev.dataTransfer.files);if(f)scan(z.dataset.drop,f)});
 
 function wire(){
+  const lf=document.getElementById('lscanfile');if(lf)lf.addEventListener('change',()=>{const f=lf.files&&lf.files[0];if(f)lobbyScan(f)});
+  if(S.lscan&&S.lscan.rows){const L=S.lscan;
+    document.querySelectorAll('[data-ladd]').forEach(c=>c.addEventListener('change',()=>{L.rows[+c.dataset.ladd].add=c.checked;render()}));
+    document.querySelectorAll('[data-lupd]').forEach(c=>c.addEventListener('change',()=>{L.rows[+c.dataset.lupd].upd=c.checked}));
+    document.querySelectorAll('[data-lf]').forEach(c=>c.addEventListener(c.tagName==='SELECT'?'change':'input',()=>{const r=L.rows[+c.dataset.i];r[c.dataset.lf]=c.value;if(c.dataset.lf==='tier'){r.ranked=true;render()}}));
+    const ls=document.getElementById('lsel');if(ls)ls.addEventListener('change',()=>{L.select=ls.checked;render()});}
   const ps=document.getElementById('psearch');
   if(ps){
     const apply=()=>{S.psearch=ps.value;const q=norm(ps.value);let any=false;
@@ -1258,6 +1402,10 @@ document.addEventListener('click',async ev=>{
     case 'claim':window.__claimOwner();break;
     case 'setadmin':window.__setAdmin(el.dataset.uid,el.dataset.on==='1',el.dataset.name||'');break;
     case 'import':el.disabled=true;window.__import();break;
+    case 'lscanpick':{const f=document.getElementById('lscanfile');if(f)f.click();break}
+    case 'lscanstop':if(S.lscan&&S.lscan.ctl)S.lscan.ctl.stop=true;S.lscan=null;render();break;
+    case 'lscanclose':S.lscan=null;render();break;
+    case 'lscansave':lobbySave();break;
     case 'roflpick':{const f=document.getElementById('roflfile');if(f)f.click();break}
     case 'roflclose':S.replay=null;render();break;
     case 'roflsave':saveReplay();break;
