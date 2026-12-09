@@ -151,6 +151,11 @@ td .tags{max-width:24em}
 .tag[title]{cursor:help}
 .tag.hot{color:var(--warn);background:color-mix(in srgb,var(--warn) 16%,transparent)}
 .tag.cold{color:var(--blue);background:color-mix(in srgb,var(--blue) 14%,transparent)}
+.match .recap{grid-column:1/-1;background:var(--surface-2);border-left:3px solid var(--gold);border-radius:10px;padding:12px 14px}
+.match .recap.empty{background:none;border:0;padding:0}
+.match .recap .rh{font-family:var(--f-display);font-weight:900;color:var(--gold);text-transform:uppercase;letter-spacing:.02em;margin-bottom:6px}
+.match .recap p{margin:0 0 4px;line-height:1.45}
+.match .recap .rb{margin-top:8px}
 .match .meta{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center}
 .win{font-family:var(--f-label);font-weight:600;letter-spacing:.06em;text-transform:uppercase;font-size:.75rem;padding:2px 6px;border-radius:3px;background:var(--gold-soft);color:var(--gold)}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(18px + env(safe-area-inset-bottom,0px));background:var(--ink);color:var(--bg);padding:9px 14px;border-radius:4px;font-size:.9rem;z-index:20}
@@ -318,7 +323,7 @@ function makeModel() {
   // App Check proves requests come from this site (reCAPTCHA Enterprise / Fraud Defense, invisible to visitors).
   if (window.RECAPTCHA_SITE_KEY) initializeAppCheck(app, { provider: new ReCaptchaEnterpriseProvider(window.RECAPTCHA_SITE_KEY), isTokenAutoRefreshEnabled: true });
   const ai = getAI(app, { backend: new GoogleAIBackend() });
-  return name => getGenerativeModel(ai, { model: name, generationConfig: { responseMimeType: "application/json", temperature: 0 } });
+  return (name, temperature = 0) => getGenerativeModel(ai, { model: name, generationConfig: { responseMimeType: "application/json", temperature } });
 }
 const toB64 = f => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.onerror = rej; r.readAsDataURL(f); });
 window.__readLobby = async file => {
@@ -330,6 +335,36 @@ window.__readLobby = async file => {
       const out = await model(MODELS[mi]).generateContent([PROMPT, { inlineData: { data, mimeType: file.type || "image/png" } }]);
       const txt = out.response.text().replace(/^```(json)?|```$/g, "").trim();
       return JSON.parse(txt);
+    } catch (e) {
+      lastErr = e;
+      if (!/not found|404|not supported|deprecat/i.test(String(e && e.message))) throw e;
+    }
+  }
+  throw lastErr;
+};
+// Post-match recap in a hype League-streamer voice, from end-of-game stats only.
+const RECAP_PROMPT = `You write the post-match recap for a friend group's League of Legends custom games (5v5 Summoner's Rift).
+Voice: a hyped League streamer reacting to the scoreboard. Loud, funny, roasting, with ALL-CAPS moments for the big numbers. Use real League lingo: diff, gap, 1v9, hard carry, fed, inting, running it down, feeding, gray screen, report top/jungle/mid/bot/support, open mid, ff15, gg go next, hardstuck, washed, goated, peel, shields, ult, the champion's own kit and abilities.
+Never use chat or stream talk: no "chat", no emotes (KEKW, LUL, Pog and so on), no "subs", "stream", "viewers", "donos". No slurs and nothing about anyone's real life, looks or identity: roast only what happened in this game.
+Facts: use ONLY the JSON below. Every number you write must appear in it or be a plain sum of it. Don't invent events, timings, items, plays, first bloods, steals or anything the stats don't show. Champion ability references are fine as flavour, but never claim a specific play happened.
+Cover: who carried the winners (and their support/enabler if the stats show it), the worst stat line on each side, the best player on the losing side, and any streak news (a Hot streak is 4+ wins in a row, Cold is 4+ losses; "streakAfter" is +wins / -losses in a row after this game, "recordAfter" is their all-time W-L in the group). Mention the game length and how it ended. Use names exactly as given.
+Length: a headline of at most 10 words, then 4 to 6 short lines (about 90 to 140 words in total).
+Style example, from a different game (copy the voice, not the facts):
+"KALISTA 1v9 — BOT DIFF, MID DIFF, EVERYTHING DIFF" / "BRO. 27 KILLS. TWENTY. SEVEN. meow4o hopped on Kalista and turned the whole Rift into his personal ARAM. Meanwhile Gypsy on Riven: 3/9/ZERO assists. ZERO. Report top, open mid, I'm DONE. 30 minutes, gg go next."
+Reply with only JSON: {"headline":"...","body":"..."}. Put each line of the body on its own line using \\n.
+Game:
+`;
+let rmi = 0;
+window.__writeRecap = async summary => {
+  if (!model) model = makeModel();
+  let lastErr;
+  for (; rmi < MODELS.length; rmi++) {
+    try {
+      const out = await model(MODELS[rmi], 0.9).generateContent(RECAP_PROMPT + JSON.stringify(summary));
+      const txt = out.response.text().replace(/^```(json)?|```$/g, "").trim();
+      const j = JSON.parse(txt);
+      if (!j || !j.headline || !j.body) throw new Error("empty recap");
+      return { headline: String(j.headline).slice(0, 120), body: String(j.body).slice(0, 1500) };
     } catch (e) {
       lastErr = e;
       if (!/not found|404|not supported|deprecat/i.test(String(e && e.message))) throw e;
@@ -966,7 +1001,8 @@ function viewHidden(){
 function viewHistory(){
   const done=S.matches.filter(m=>m.status==='done').sort((a,b)=>b.createdAt-a.createdAt);
   if(!done.length) return `<div class="notice"><h2>No games logged yet</h2><div>Lock in teams from the Lobby, then record the winner when the game ends.</div><button class="btn" data-act="goto-lobby">Go to Lobby</button></div>`;
-  return `<div class="panel"><h2>Match log</h2><div>${done.map(m=>{
+  const missing=canWrite?done.filter(m=>!m.recap&&hasKDA(m)).length:0;
+  return `<div class="panel"><div class="row between"><h2>Match log</h2>${missing?`<button class="btn small" data-act="recapall" ${S.recapAll?'disabled':''}>${S.recapAll?'Writing recaps…':`Write ${missing} missing recap${missing===1?'':'s'}`}</button>`:''}</div><div>${done.map(m=>{
     const d=D.deltas[m.id]||{};
     const side=s=>`<div class="side ${s}"><div class="t">${s==='blue'?'Blue':'Red'} ${m.winner===s?'<span class="win">Win</span>':''}</div>
       ${m[s].map(x=>{const st=(m.stats||{})[x.pid]||{};const k=st.k!=null&&st.k!==''?` <span class="muted num">${st.k}/${st.d}/${st.a}</span>`:'';
@@ -974,7 +1010,7 @@ function viewHistory(){
         return `<div class="line"><span class="rl">${RL[x.role]}</span><span class="nm">${esc(pname(x.pid))}${st.champ?' <span class="muted">· '+esc(st.champ)+'</span>':''}${k}</span>${dl}</div>`}).join('')}</div>`;
     const stk=D.stakes[m.id];
     const conf=S.confirm==='delm-'+m.id;
-    return `<div class="match">${side('blue')}${side('red')}<div class="meta"><span class="hint">${new Date(m.createdAt).toLocaleString([], {dateStyle:'medium',timeStyle:'short'})}${m.mode==='wheel'?' · Wheel':m.mode==='balanced'?' · Balanced':''}${stk!=null?' · '+stakesLabel(stk)+' stakes':''}</span>
+    return `<div class="match">${side('blue')}${side('red')}${recapBlock(m)}<div class="meta"><span class="hint">${new Date(m.createdAt).toLocaleString([], {dateStyle:'medium',timeStyle:'short'})}${m.mode==='wheel'?' · Wheel':m.mode==='balanced'?' · Balanced':''}${stk!=null?' · '+stakesLabel(stk)+' stakes':''}</span>
       ${conf?`<span class="row"><span class="hint">Delete this game? Ratings will be recalculated.</span><button class="btn small danger" data-act="delmatch-yes" data-id="${m.id}">Delete</button><button class="btn small" data-act="confirm-no">Keep</button></span>`
         :`<button class="btn small" data-act="delmatch" data-id="${m.id}" ${canWrite?'':'disabled'}>Delete</button>`}</div></div>`}).join('')}</div></div>`;
 }
@@ -1289,14 +1325,66 @@ async function saveReplay(){
   if(R.target!=='new'&&!pend){toast('That game no longer exists. Pick where to save again.');R.saving=false;R.target='new';render();return}
   const doc={status:'done',mode:R.mode,blue:team('blue'),red:team('red'),winner:r.winner,stats,gameId:r.gameId,length:r.length,source:'replay',
     createdAt:pend?pend.createdAt:Date.now(),finishedAt:Date.now()};
-  const ok=await guard(async()=>{if(pend)await db.doc('matches/'+pend.id).set(doc);else await db.collection('matches').add(doc)},`${r.winner==='blue'?'Blue':'Red'} side win saved from the replay`);
+  let savedId=pend?pend.id:null;
+  const ok=await guard(async()=>{if(pend)await db.doc('matches/'+pend.id).set(doc);else savedId=(await db.collection('matches').add(doc)).id},`${r.winner==='blue'?'Blue':'Red'} side win saved from the replay`);
   if(!ok){R.saving=false;render();return}
+  if(savedId)setTimeout(()=>writeRecap(savedId,true),800);
   // remember each player's permanent Riot ID so future replays match exactly
   for(const [i,p] of r.players.entries()){const pid=R.map[i],pl=pById(pid);if(!pl||!p.puuid)continue;
     const patch={};if(pl.puuid!==p.puuid)patch.puuid=p.puuid;if(!pl.riot&&p.name)patch.riot=p.name+(p.tag?'#'+p.tag:'');
     if(Object.keys(patch).length){try{await db.doc('players/'+pid).update(patch)}catch(e){console.error(e)}}}
   if(pend){delete S.drafts[pend.id];delete S.scan[pend.id]}
   S.replay=null;render();
+}
+// ---------- post-match recap (Gemini via Firebase AI Logic) ----------
+// Built only from public info: end-of-game stats, results, visible rating changes and streaks. Never hidden ratings.
+function hasKDA(m){return Object.values(m.stats||{}).some(s=>s&&s.k!=null&&s.k!=='')}
+function recapSummary(m){
+  const done=S.matches.filter(x=>x.status==='done').sort((a,b)=>a.createdAt-b.createdAt);
+  const rec={},streak={};
+  for(const x of done){for(const s of ['blue','red'])for(const e of x[s]){const won=x.winner===s,r=rec[e.pid]||(rec[e.pid]={w:0,l:0});won?r.w++:r.l++;
+      const k=streak[e.pid]||0;streak[e.pid]=won?(k>0?k+1:1):(k<0?k-1:-1)}
+    if(x.id===m.id)break}
+  const st=m.stats||{},num=v=>v==null||v===''?null:+v;
+  const teamK=s=>m[s].reduce((q,e)=>q+(num((st[e.pid]||{}).k)||0),0);
+  const tk={blue:teamK('blue'),red:teamK('red')};
+  const dv=D.deltas[m.id]||{},pre=D.pre[m.id];
+  const players=['blue','red'].flatMap(s=>m[s].map(e=>{const q=st[e.pid]||{},k=num(q.k),a=num(q.a);
+    const o={name:pname(e.pid),side:s,won:m.winner===s,role:e.role,champion:q.champ||null,kills:k,deaths:num(q.d),assists:a,
+      killParticipationPct:k!=null&&tk[s]?Math.round(100*(k+(a||0))/tk[s]):null,gold:num(q.gold),cs:num(q.cs),damageToChampions:num(q.dmg),visionScore:num(q.vis),
+      takedownsBefore15:num(q.tk15),turretPlates:num(q.plates),visibleRatingChange:dv[e.pid]??null,
+      recordAfter:rec[e.pid]?rec[e.pid].w+'-'+rec[e.pid].l:null,streakAfter:streak[e.pid]||0};
+    if(o.streakAfter>=STREAK)o.form='Hot';else if(o.streakAfter<=-STREAK)o.form='Cold';
+    for(const kk in o)if(o[kk]==null)delete o[kk];return o}));
+  const fav=pre?(pre.vB>=0.5?'blue':'red'):null;
+  return {mode:m.mode==='wheel'?'Fortune wheel (random teams)':'Balanced teams',winner:m.winner,
+    gameLength:m.length?Math.floor(m.length/60)+':'+String(Math.round(m.length%60)).padStart(2,'0'):null,
+    teamKills:tk,stakes:D.stakes[m.id]!=null?stakesLabel(D.stakes[m.id]):null,
+    ladderFavourite:fav,upsetOnTheLadder:fav?m.winner!==fav:null,players};
+}
+async function writeRecap(id,auto){
+  S.recapBusy=S.recapBusy||new Set();if(S.recapBusy.has(id))return false;
+  let m=null;for(let i=0;i<20&&!(m=S.matches.find(x=>x.id===id&&x.status==='done'));i++)await new Promise(r=>setTimeout(r,250));
+  if(!m||!hasKDA(m))return false;
+  if(!window.__writeRecap){if(!auto)toast('Recaps are still loading. Try again in a few seconds.');return false}
+  S.recapBusy.add(id);render();
+  try{const r=await window.__writeRecap(recapSummary(m));
+    await db.doc('matches/'+id).update({recap:{headline:r.headline,body:r.body,at:Date.now()}});return true}
+  catch(e){console.error(e);if(!auto)toast('Couldn’t write the recap. Try again.');return false}
+  finally{S.recapBusy.delete(id);render()}
+}
+async function writeMissingRecaps(){
+  const todo=S.matches.filter(m=>m.status==='done'&&!m.recap&&hasKDA(m)).sort((a,b)=>a.createdAt-b.createdAt);
+  S.recapAll=true;render();let n=0;
+  for(const m of todo){if(await writeRecap(m.id,true))n++}
+  S.recapAll=false;render();toast(n?`Wrote ${n} recap${n===1?'':'s'}`:'No recaps written. Try again in a minute.');
+}
+function recapBlock(m){
+  const busy=S.recapBusy&&S.recapBusy.has(m.id),can=canWrite&&hasKDA(m);
+  if(!m.recap&&!busy&&!can)return '';
+  const btn=can?`<button class="btn small" data-act="recap" data-id="${m.id}" ${busy?'disabled':''}>${busy?'Writing…':m.recap?'Regenerate':'Write recap'}</button>`:'';
+  if(!m.recap)return `<div class="recap empty">${btn}</div>`;
+  return `<div class="recap"><div class="rh">${esc(m.recap.headline)}</div>${esc(m.recap.body).split('\n').filter(s=>s.trim()).map(s=>`<p>${s}</p>`).join('')}${btn?`<div class="rb">${btn}</div>`:''}</div>`;
 }
 async function addReplayPlayer(i){
   const R=S.replay;if(!R||!R.r)return;const p=R.r.players[i];
@@ -1410,6 +1498,8 @@ document.addEventListener('click',async ev=>{
     case 'roflclose':S.replay=null;render();break;
     case 'roflsave':saveReplay();break;
     case 'roflnew':addReplayPlayer(+el.dataset.i);break;
+    case 'recap':writeRecap(id,false);break;
+    case 'recapall':writeMissingRecaps();break;
     case 'scanpick':{const f=document.getElementById('scanfile-'+id);if(f)f.click();break}
     case 'scanstop':{const sc=S.scan[id];if(sc&&sc.ctl)sc.ctl.abort();break}
     case 'cancel':S.confirm='cancel-'+id;render();break;
